@@ -2,6 +2,10 @@ import { decodeAudio, detectHits, findRallies, analyzeStrokes, classify, strokeC
 import { trackWindows } from "./pose.js";
 
 const $ = (id) => document.getElementById(id);
+// Inside Claude the page can't load the pose model from another site, so it finds
+// rallies only and points to the website for the stroke breakdown.
+const IN_CLAUDE = !!window.TT_IN_CLAUDE;
+const SITE = "https://vyom-gupta-alt.github.io/TT-analyzer/";
 const LABEL = {
   serve_pendulum: "Pendulum serve", serve_reverse_pendulum: "Reverse pendulum serve", serve_tomahawk: "Tomahawk serve",
   serve_backhand: "Backhand serve", receive_short_flick: "Short flick", receive_long_flick: "Long flick",
@@ -85,7 +89,12 @@ async function start(file) {
     return fail("No rallies were found. The app listens for the ball hitting bats and the table, so the video needs clear sound of the ball. Try a video recorded closer to the table, without music or commentary over it.");
   }
   await openMatch();
-  runPose();
+  if (IN_CLAUDE) {
+    $("poseNote").hidden = false;
+    $("poseNote").innerHTML = `<b>Rallies are ready.</b> The stroke breakdown and comparison need the full website, because Claude pages can't load the pose model. Open <a href="${SITE}" target="_blank" rel="noopener" style="color:var(--ball)">${SITE}</a> and drop the same video in there.`;
+    $("strokeHint").textContent = "Strokes are analysed on the website version.";
+    $("detail").textContent = "Open the website version to see your strokes.";
+  } else runPose();
 }
 
 async function openMatch() {
@@ -178,18 +187,19 @@ function boxCrop(b, aspect = 4 / 5, pad = 1.25, vw = 16, vh = 9) {
 const vAspect = () => [vid.videoWidth || 16, vid.videoHeight || 9];
 
 // ---------------------------------------------------------------- render
+if (IN_CLAUDE) { $("exportVideo").hidden = true; $("exportJson").hidden = true; }
 function refreshAll() {
   S.strokes = S.rallies.flatMap((r) => r.strokes);
   S.keyframes = [...new Set(S.strokes.flatMap((s) => s.keyframes.map((k) => +k.time.toFixed(3))))].sort((a, b) => a - b);
   const kept = S.rallies.reduce((a, r) => a + r.duration, 0);
   $("sRallies").textContent = S.rallies.length;
-  $("sStrokes").textContent = S.posing ? "…" : S.strokes.length;
+  $("sStrokes").textContent = IN_CLAUDE ? "–" : S.posing ? "…" : S.strokes.length;
   $("sLongest").innerHTML = `${S.rallies.reduce((a, r) => Math.max(a, r.hit_times.length), 0)}<small>hits</small>`;
   const cut = Math.max(0, Math.round((1 - kept / S.duration) * 100));
   $("sCut").innerHTML = `${cut}<small>%</small>`; $("cutBar").style.width = `${cut}%`;
   $("cutText").textContent = `${fmt(S.duration)} of video becomes ${fmt(kept)} of rallies.`;
   buildTracks(); buildStrip(); buildTabs(); renderList();
-  $("strokeHint").textContent = S.posing ? "Strokes appear here when the analysis finishes." : "Pick a skill, then a stroke to see how you hit it.";
+  if (!IN_CLAUDE) $("strokeHint").textContent = S.posing ? "Strokes appear here when the analysis finishes." : "Pick a skill, then a stroke to see how you hit it.";
 }
 function toVirtual(t) { const i = S.rallies.findIndex((r) => t >= r.start && t <= r.end); return i < 0 ? null : S.OFF[i] + t - S.rallies[i].start; }
 function fromVirtual(v) { for (let i = S.rallies.length - 1; i >= 0; i--) if (v >= S.OFF[i]) return S.rallies[i].start + v - S.OFF[i]; return 0; }
@@ -236,7 +246,7 @@ function renderList() {
   const types = TABS.find((x) => x[0] === S.tab)[2];
   const shown = types ? S.strokes.filter((s) => types.includes(s.stroke_type)) : S.strokes;
   const list = $("list");
-  list.innerHTML = shown.length ? "" : `<div class="empty">${S.posing ? "Watching your strokes…" : "No strokes like this in this match."}</div>`;
+  list.innerHTML = shown.length ? "" : `<div class="empty">${IN_CLAUDE ? "Stroke analysis runs on the website version." : S.posing ? "Watching your strokes…" : "No strokes like this in this match."}</div>`;
   const [vw, vh] = vAspect();
   shown.forEach((s) => {
     const b = document.createElement("button");
@@ -247,7 +257,7 @@ function renderList() {
     list.appendChild(b);
     setBg(b.querySelector(".mini"), grab(S.url, s.time, boxCrop(s.box, 1, 1.25, vw, vh), 160));
   });
-  if (!S.sel) { $("detail").className = "empty"; $("detail").textContent = S.posing ? "Strokes appear here soon." : "Pick a stroke on the left."; }
+  if (!S.sel && !IN_CLAUDE) { $("detail").className = "empty"; $("detail").textContent = S.posing ? "Strokes appear here soon." : "Pick a stroke on the left."; }
 }
 function select(s) {
   S.sel = s; $("loop").disabled = false;
