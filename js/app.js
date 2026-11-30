@@ -1,4 +1,4 @@
-import { decodeAudio, detectHits, findRallies, analyzeStrokes, classify, strokeContext, compareStrokes } from "./engine.js";
+import { decodeAudio, analyzeAudio, pickHits, findRallies, analyzeStrokes, classify, strokeContext, compareStrokes } from "./engine.js";
 import { trackWindows } from "./pose.js";
 
 const $ = (id) => document.getElementById(id);
@@ -37,6 +37,7 @@ $("play").innerHTML = PLAY;
 
 // ---------------------------------------------------------------- state
 const S = { url: null, name: "", duration: 0, fps: 30, rallies: [], strokes: [], OFF: [], TOTAL: 0, keyframes: [],
+  audio: null, sens: 0.85, extraBefore: 0, extraAfter: 0, manual: [], excluded: [], allStrokes: [], poseDone: [], poseQueued: false,
   mode: "rallies", lines: false, loop: false, sel: null, tab: "all", posing: false, poseError: null };
 const vid = $("vid"), cv = $("cv");
 
@@ -81,20 +82,23 @@ async function start(file) {
   S.duration = samples.length / 22050;
   step("audio", "done"); meter(0.15); step("rallies", "now");
   await new Promise((r) => setTimeout(r, 30));
-  const hits = detectHits(samples);
-  S.rallies = findRallies(hits, S.duration);
+  S.audio = analyzeAudio(samples);
+  S.manual = []; S.excluded = []; S.allStrokes = []; S.poseDone = [];
+  redetect();
   samples = null;
   step("rallies", "done", `${S.rallies.length} rallies`); meter(0.25);
-  if (!S.rallies.length) {
-    return fail("No rallies were found. The app listens for the ball hitting bats and the table, so the video needs clear sound of the ball. Try a video recorded closer to the table, without music or commentary over it.");
-  }
   await openMatch();
+  if (!S.rallies.length) {
+    $("poseNote").hidden = false;
+    $("poseNote").innerHTML = "<b>No rallies found yet.</b> The app listens for the ball hitting bats and the table. Turn up <b>How hard it listens for the ball</b> on the right, or switch to Full match, pause where a rally is and press <b>+ Add a rally here</b>.";
+    return;
+  }
   if (IN_CLAUDE) {
     $("poseNote").hidden = false;
     $("poseNote").innerHTML = `<b>Rallies are ready.</b> The stroke breakdown and comparison need the full website, because Claude pages can't load the pose model. Open <a href="${SITE}" target="_blank" rel="noopener" style="color:var(--ball)">${SITE}</a> and drop the same video in there.`;
     $("strokeHint").textContent = "Strokes are analysed on the website version.";
     $("detail").textContent = "Open the website version to see your strokes.";
-  } else runPose();
+  } else runPose(uncovered());
 }
 
 async function openMatch() {
@@ -108,21 +112,76 @@ async function openMatch() {
 }
 
 // ---------------------------------------------------------------- pose (strokes)
-async function runPose() {
+// ---------------------------------------------------------------- rally finder
+function redetect() {
+  let rs = findRallies(S.audio, S.duration, { sensitivity: S.sens, extraBefore: S.extraBefore, extraAfter: S.extraAfter,
+    manual: S.manual.map((m) => ({ ...m, hit_times: [], strokes: [] })) });
+  const over = (r, [a, b]) => Math.max(0, Math.min(r.end, b) - Math.max(r.start, a));
+  rs = rs.filter((r) => !S.excluded.some((x) => over(r, x) > 0.5 * (r.end - r.start)));
+  rs.forEach((r, i) => { r.index = i; r.duration = r.end - r.start; });
+  S.rallies = rs;
+  assignStrokes();
+  const n = S.excluded.length;
+  $("removedNote").hidden = !n;
+  $("removedNote").innerHTML = n ? `${n} clip${n > 1 ? "s" : ""} removed · <button class="linkbtn" id="undoRemove">bring back</button>` : "";
+  if (n) $("undoRemove").onclick = () => { S.excluded = []; afterChange(); };
+}
+window.__ttState = () => S.rallies.map((r) => ({ start: r.start, end: r.end }));
+function afterChange() {
+  redetect(); refreshAll();
+  if (!IN_CLAUDE && S.poseDone.length && uncovered().length) runPose(uncovered());
+}
+function uncovered() {
+  const out = [];
+  for (const r of S.rallies) {
+    let segs = [[r.start, r.end]];
+    for (const [a, b] of S.poseDone) segs = segs.flatMap(([x, y]) => (b <= x || a >= y) ? [[x, y]] : [[x, Math.min(y, a)], [Math.max(x, b), y]].filter(([p, q]) => q - p > 0.05));
+    out.push(...segs.filter(([x, y]) => y - x >= 1));
+  }
+  return out;
+}
+function assignStrokes() {
+  for (const r of S.rallies) {
+    const mine = S.allStrokes.filter((s) => s.time >= r.start && s.time <= r.end).sort((a, b) => a.time - b.time);
+    r.strokes = mine.map((s, k) => {
+      const [type, confidence] = classify(s.metrics, strokeContext(s, r, k === 0));
+      return { ...s, stroke_type: type, confidence, rally_index: r.index, key: `${r.index}:${k}` };
+    });
+  }
+  if (S.sel) S.sel = S.rallies.flatMap((r) => r.strokes).find((x) => Math.abs(x.time - S.sel.time) < 1e-3) || null;
+}
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+const tune = debounce(afterChange, 150);
+$("sens").oninput = (e) => { S.sens = +e.target.value; tune(); };
+$("extraB").oninput = (e) => { S.extraBefore = +e.target.value; $("extraBOut").textContent = `${S.extraBefore} s`; tune(); };
+$("extraA").oninput = (e) => { S.extraAfter = +e.target.value; $("extraAOut").textContent = `${S.extraAfter} s`; tune(); };
+$("addRally").onclick = () => {
+  const t = vid.currentTime;
+  S.manual.push({ start: Math.max(0, t - 4), end: Math.min(S.duration, t + 6), serve_toss_time: Math.max(0, t - 3),
+    serve_contact_time: Math.max(0, t - 2.3), last_hit_time: t + 4.5, end_reason: "added", confidence: 1, manual: true });
+  S.excluded = S.excluded.filter(([a, b]) => b < t - 4 || a > t + 6);
+  afterChange();
+};
+
+// ---------------------------------------------------------------- pose (strokes)
+async function runPose(windows) {
+  if (S.posing) { S.poseQueued = true; return; }
+  if (!windows.length) return;
   S.posing = true; step("pose", "now");
-  const pv = $("poseVideo"); pv.src = S.url;
+  const pv = $("poseVideo"); if (pv.getAttribute("src") !== S.url) pv.src = S.url;
   setPoseNote(0);
   try {
-    const windows = S.rallies.map((r) => [r.start, r.end]);
     const fps = +(new URLSearchParams(location.search).get("posefps") || 30);
     const seqs = await trackWindows(pv, windows, (f) => setPoseNote(f), { fps });
+    const hits = pickHits(S.audio, 1).map((h) => h.time);
     seqs.forEach((seq, i) => {
-      const r = S.rallies[i];
-      const found = analyzeStrokes(seq, r.hit_times).sort((a, b) => a.time - b.time);
-      r.strokes = found.map((s, k) => {
-        const [type, confidence] = classify(s.metrics, strokeContext(s, r, k === 0));
-        return { ...s, stroke_type: type, confidence, rally_index: r.index, key: `${r.index}:${k}`, box: boxOf(s.track.image) };
-      });
+      const [a, b] = windows[i];
+      const found = analyzeStrokes(seq, hits.filter((t) => t >= a && t <= b));
+      for (const s of found) {
+        if (S.allStrokes.some((x) => Math.abs(x.time - s.time) < 0.2)) continue;
+        S.allStrokes.push({ ...s, box: boxOf(s.track.image) });
+      }
+      S.poseDone.push([a, b]);
     });
     S.posing = false;
     $("poseNote").hidden = true;
@@ -132,7 +191,9 @@ async function runPose() {
     $("poseNote").hidden = false;
     $("poseNote").innerHTML = "<b>Stroke analysis couldn't run in this browser.</b> The rallies above still work. Try Chrome or Edge on a computer for the stroke breakdown.";
   }
+  assignStrokes();
   refreshAll();
+  if (S.poseQueued) { S.poseQueued = false; const u = uncovered(); if (u.length) runPose(u); }
 }
 function setPoseNote(f) {
   $("poseNote").hidden = false;
@@ -207,7 +268,8 @@ function buildTracks() {
   let acc = 0; S.OFF = S.rallies.map((r) => { const o = acc; acc += r.end - r.start; return o; }); S.TOTAL = acc || 1;
   const d = S.duration || 1;
   const tick = (s, x) => `<div class="tick${S.sel?.key === s.key ? " sel" : ""}" data-k="${s.key}" title="${label(s.stroke_type)} · ${fmt(s.time)}" style="left:${x};background:var(--${family(s.stroke_type)})"></div>`;
-  $("trackF").innerHTML = S.rallies.map((r) => `<div class="blk" style="left:${pct(r.start, d)};width:${pct(r.end - r.start, d)}"><em>${r.index + 1}</em></div>`).join("")
+  const heard = S.audio ? pickHits(S.audio, S.sens).map((h) => `<div class="hit" style="left:${pct(h.time, d)}"></div>`).join("") : "";
+  $("trackF").innerHTML = heard + S.rallies.map((r) => `<div class="blk" style="left:${pct(r.start, d)};width:${pct(r.end - r.start, d)}"><em>${r.index + 1}</em></div>`).join("")
     + S.strokes.map((s) => tick(s, pct(s.time, d))).join("") + `<div class="head" id="headF"></div>`;
   $("trackR").innerHTML = S.rallies.map((r, i) => `<div class="blk" style="left:calc(${pct(S.OFF[i], S.TOTAL)} + 2px);width:calc(${pct(r.end - r.start, S.TOTAL)} - 4px)"><em>${r.index + 1}</em></div>`).join("")
     + S.strokes.map((s) => { const v = toVirtual(s.time); return v === null ? "" : tick(s, pct(v, S.TOTAL)); }).join("") + `<div class="head" id="headR"></div>`;
@@ -227,10 +289,17 @@ function buildStrip() {
   S.rallies.forEach((r) => {
     const b = document.createElement("button");
     b.className = "rcard"; b.dataset.i = r.index;
-    b.innerHTML = `<div class="thumb"><span class="n">Rally ${r.index + 1}</span><span class="d">${r.duration.toFixed(1)}s</span></div>
+    b.innerHTML = `<span class="x" role="button" aria-label="Remove this clip" title="Remove this clip">✕</span>
+      <div class="thumb"><span class="n">Rally ${r.index + 1}</span><span class="d">${r.duration.toFixed(1)}s</span>${r.manual ? '<span class="added">added by you</span>' : ""}</div>
       <div class="rmeta"><div class="dots">${r.strokes.map((s) => `<i title="${label(s.stroke_type)}" style="background:var(--${family(s.stroke_type)})"></i>`).join("")}</div>
       <small class="num">${r.hit_times.length} ball contacts · starts ${fmt(r.start)}</small></div>`;
     b.onclick = () => { vid.currentTime = r.start; vid.play().catch(() => {}); window.scrollTo({ top: 0, behavior: "smooth" }); };
+    b.querySelector(".x").onclick = (e) => {
+      e.stopPropagation();
+      S.manual = S.manual.filter((m) => m.end < r.start || m.start > r.end);
+      S.excluded.push([r.start, r.end]);
+      afterChange();
+    };
     strip.appendChild(b);
     setBg(b.querySelector(".thumb"), grab(S.url, Math.min(r.serve_contact_time + 1.0, r.end - 0.1), null, 480));
   });

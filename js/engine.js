@@ -58,42 +58,72 @@ function rollingMeanStd(x, half) {
   return { mean, std };
 }
 
-/** Ball-contact clicks: [{time, strength, bandRatio}] */
-export function detectHits(samples, sr = AUDIO.sr, cfg = AUDIO) {
-  if (samples.length < cfg.win * 4) return [];
+/**
+ * Every possible ball-contact click in the recording, with loose thresholds.
+ * Done once per video; `pickHits` then filters by sensitivity instantly.
+ * Returns {candidates: [{time, rise, level, ratio}], duration}.
+ */
+export function analyzeAudio(samples, sr = AUDIO.sr, cfg = AUDIO) {
+  if (samples.length < cfg.win * 4) return { candidates: [], duration: samples.length / sr };
   const f0 = Math.sqrt(cfg.bandLow * cfg.bandHigh), q = f0 / (cfg.bandHigh - cfg.bandLow);
-  // two cascaded band-passes give a steeper band edge
   const band = frameEnergy(biquadBandpass(biquadBandpass(samples, sr, f0, q), sr, f0, q), cfg.hop, cfg.win);
   const total = frameEnergy(highpass(samples, sr, 80), cfg.hop, cfg.win);
-  const n = band.length, EPS = 1e-10;
+  const n = band.length, EPS = 1e-10, fps = sr / cfg.hop;
   const logE = new Float64Array(n);
   for (let i = 0; i < n; i++) logE[i] = Math.log(band[i] + EPS);
-  const onset = new Float64Array(n);
-  for (let i = 2; i < n; i++) onset[i] = Math.max(0, logE[i] - Math.max(logE[i - 1], logE[i - 2]));
-  const fps = sr / cfg.hop;
-  const th = rollingMeanStd(onset, Math.round(0.3 * fps));
-  const bg = rollingMeanStd(logE, Math.round(0.75 * fps));
-  const minGap = Math.max(1, Math.round(cfg.minGap * fps));
-  const hits = [];
+  // background level: a slow 3 s average. Clicks fill only a few % of the frames,
+  // so even a fast rally barely moves it (the old 0.6 s window got swamped by hits)
+  const bg = rollingMeanStd(logE, Math.round(1.5 * fps)).mean;
+  const out = [];
   let last = -1e9;
-  for (let i = 1; i < n - 1; i++) {
-    const thr = th.mean[i] + 4 * Math.max(th.std[i], 0.05) + cfg.minRise;
-    if (onset[i] <= thr || onset[i] < onset[i - 1] || onset[i] < onset[i + 1]) continue;
+  for (let i = 2; i < n - 1; i++) {
+    const rise = logE[i] - Math.max(logE[i - 1], logE[i - 2]);
+    if (rise < 0.3) continue;
+    const riseNext = logE[i + 1] - Math.max(logE[i], logE[i - 1]);
+    if (riseNext > rise) continue;                       // keep the steepest frame of the attack
     let ratio = 0, level = -1e9;
     for (let k = i; k < Math.min(n, i + 3); k++) {
       ratio = Math.max(ratio, band[k] / (total[k] + EPS));
-      level = Math.max(level, (logE[k] - bg.mean[i]) * 10 / Math.LN10);
+      level = Math.max(level, (logE[k] - bg[i]) * 10 / Math.LN10);
     }
-    if (ratio < cfg.minBandRatio || level < cfg.minLevelDb) continue;
-    const time = (i * cfg.hop + cfg.win / 2) / sr, strength = onset[i] - thr;
-    if (i - last < minGap) {
-      if (hits.length && strength > hits[hits.length - 1].strength) { hits[hits.length - 1] = { time, strength, bandRatio: ratio }; last = i; }
+    if (level < 2 || ratio < 0.04) continue;
+    const time = (i * cfg.hop + cfg.win / 2) / sr;
+    if (time - last < 0.06) {
+      const prev = out[out.length - 1];
+      if (prev && level > prev.level) { out[out.length - 1] = { time, rise, level, ratio }; last = time; }
       continue;
     }
-    hits.push({ time, strength, bandRatio: ratio });
-    last = i;
+    out.push({ time, rise, level, ratio });
+    last = time;
   }
-  return hits;
+  return { candidates: out, duration: samples.length / sr };
+}
+
+/** Thresholds for a sensitivity from 0 (strict) to 1 (picks up faint hits). */
+export function thresholds(sensitivity = 0.7) {
+  const s = Math.max(0, Math.min(1, sensitivity)), lerp = (a, b) => a + (b - a) * s;
+  return { rise: lerp(0.9, 0.3), level: lerp(8, 2), ratio: lerp(0.14, 0.04), strong: lerp(12, 7) };
+}
+
+/**
+ * Ball contacts at a given sensitivity. A click counts if it is loud and clear on
+ * its own, or if it keeps the rhythm of a rally (another click 0.12-1.6 s away).
+ */
+export function pickHits(analysis, sensitivity = 0.7) {
+  const th = thresholds(sensitivity);
+  const c = analysis.candidates.filter((h) => h.rise >= th.rise && h.level >= th.level && h.ratio >= th.ratio);
+  const hasNeighbour = (i) => {
+    for (let j = i - 1; j >= 0 && c[i].time - c[j].time <= 1.6; j--) if (c[i].time - c[j].time >= 0.12) return true;
+    for (let j = i + 1; j < c.length && c[j].time - c[i].time <= 1.6; j++) if (c[j].time - c[i].time >= 0.12) return true;
+    return false;
+  };
+  return c.filter((h, i) => h.level >= th.strong || hasNeighbour(i))
+    .map((h) => ({ time: h.time, strength: h.rise, bandRatio: h.ratio }));
+}
+
+/** Ball-contact clicks: [{time, strength, bandRatio}] */
+export function detectHits(samples, sr = AUDIO.sr, sensitivity = 0.7) {
+  return pickHits(analyzeAudio(samples, sr), sensitivity);
 }
 
 /** Decode a video/audio File to mono Float32 at sr. */
@@ -111,10 +141,21 @@ export async function decodeAudio(file, sr = AUDIO.sr) {
 }
 
 // ------------------------------------------------------------------ rallies
-export const RALLY = { preRoll: 1.0, postRoll: 0.6, minHits: 3, maxGap: 1.6, maxRally: 60, toss: 0.7,
-  dribbleMax: 0.35, dribbleDecay: 0.92, minConfidence: 0.35 };
+export const RALLY = {
+  preRoll: 1.0,          // clip starts this long before the (estimated) serve toss
+  toss: 0.7,             // ball is tossed ~0.7 s before the serve is hit
+  postRoll: 1.5,         // kept after the last ball sound, so the end of the point isn't lost
+  minHits: 3, maxGap: 2.2, maxRally: 90, mergeGap: 3.0,
+  dribbleMax: 0.35, dribbleDecay: 0.92, minConfidence: 0.2,
+};
 
-export function findRallies(hits, duration, cfg = RALLY) {
+/**
+ * Hits -> rally clips. `input` is either a hit list or the result of analyzeAudio
+ * (then opts.sensitivity applies). opts.extraBefore / opts.extraAfter add margin.
+ */
+export function findRallies(input, duration, opts = {}) {
+  const cfg = { ...RALLY, ...opts };
+  const hits = Array.isArray(input) ? input : pickHits(input, opts.sensitivity ?? 0.7);
   const times = hits.map((h) => h.time).sort((a, b) => a - b);
   const groups = [];
   let g = [];
@@ -124,12 +165,13 @@ export function findRallies(hits, duration, cfg = RALLY) {
   }
   if (g.length) groups.push(g);
 
-  const rallies = [];
+  let rallies = [];
   for (let grp of groups) {
     // the server bouncing the ball before serving: >= 3 steady, slow intervals at the start
     const iv = grp.slice(1).map((t, i) => t - grp[i]);
     let run = 0;
     while (run + 1 < iv.length && iv[run] >= 0.4 && Math.abs(iv[run + 1] - iv[run]) <= 0.12 * iv[run]) run++;
+    const pre = run >= 2 ? grp.slice(0, run + 2) : [];
     if (run >= 2) grp = grp.slice(run + 2);
     // a dead ball dribbling on the table: shortening intervals at the end
     const iv2 = grp.slice(1).map((t, i) => t - grp[i]);
@@ -144,25 +186,43 @@ export function findRallies(hits, duration, cfg = RALLY) {
     const inGroup = hits.filter((h) => h.time >= contact - 1e-3 && h.time <= lastHit + 1e-3);
     const parts = [
       Math.min(1, (grp.length - 1) / 4),
-      iv3.length ? iv3.filter((x) => x >= 0.1 && x <= 1.2).length / iv3.length : 0,
-      Math.min(1, (inGroup.reduce((a, h) => a + h.bandRatio, 0) / Math.max(inGroup.length, 1)) / (2 * AUDIO.minBandRatio)),
+      iv3.length ? iv3.filter((x) => x >= 0.1 && x <= 1.3).length / iv3.length : 0,
+      Math.min(1, (inGroup.reduce((a, h) => a + h.bandRatio, 0) / Math.max(inGroup.length, 1)) / 0.2),
     ];
     const confidence = (parts[0] + parts[1] + parts[2] * 0.5) / 2.5;
     if (confidence < cfg.minConfidence) continue;
+    // rhythm: in a rally the ball is heard every 0.15-0.9 s; background noise is random
+    const sorted = iv3.slice().sort((a, b) => a - b), med = sorted[Math.floor(sorted.length / 2)];
+    const quick = iv3.filter((x) => x >= 0.12 && x <= 1.0).length / Math.max(iv3.length, 1);
+    if (med > 0.9 || quick < 0.6) continue;
     const toss = Math.max(0, contact - cfg.toss);
     rallies.push({
-      start: Math.max(0, toss - cfg.preRoll), end: Math.min(duration || Infinity, lastHit + 0.3 + cfg.postRoll),
+      start: Math.max(0, toss - cfg.preRoll - (cfg.extraBefore || 0)),
+      end: Math.min(duration || Infinity, lastHit + cfg.postRoll + (cfg.extraAfter || 0)),
       serve_toss_time: toss, serve_contact_time: contact, last_hit_time: lastHit,
-      end_reason: dribbled ? "dribble" : "audio_gap", confidence, hit_times: grp, strokes: [],
+      end_reason: dribbled ? "dribble" : "audio_gap", confidence, hit_times: grp, pre_serve: pre, strokes: [],
     });
   }
-  rallies.sort((a, b) => a.start - b.start);
-  for (let i = 1; i < rallies.length; i++) {
-    const p = rallies[i - 1], r = rallies[i];
-    if (r.start < p.end) { p.end = Math.max(p.last_hit_time, r.start); if (r.start < p.end) r.start = p.end; }
-  }
+  rallies = mergeClose(rallies.concat(opts.manual || []), cfg.mergeGap);
   rallies.forEach((r, i) => { r.index = i; r.duration = r.end - r.start; });
   return rallies;
+}
+
+/** Join clips that touch or nearly touch: one point is never split in two. */
+function mergeClose(rallies, gap) {
+  rallies.sort((a, b) => a.start - b.start);
+  const out = [];
+  for (const r of rallies) {
+    const p = out[out.length - 1];
+    if (p && r.start - p.end < gap) {
+      p.end = Math.max(p.end, r.end);
+      p.last_hit_time = Math.max(p.last_hit_time, r.last_hit_time);
+      p.hit_times = [...p.hit_times, ...r.hit_times].sort((a, b) => a - b);
+      p.confidence = Math.max(p.confidence, r.confidence);
+      p.manual = p.manual || r.manual;
+    } else out.push({ ...r });
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ vectors
